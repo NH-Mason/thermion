@@ -919,7 +919,7 @@ typedef _PinnedMaterialTools = ({
 });
 
 /// Filament release tag that [_aoaMaterialToolsPins] corresponds to.
-const String _aoaPinnedMaterialToolsFilamentVersion = 'v1.77.2';
+const String _aoaPinnedMaterialToolsFilamentVersion = 'v1.81.0';
 
 /// Fork-side SHA-256 pins for the host matc/resgen archives and extracted
 /// binaries downloaded by the build hook (#483). Enforced independently of
@@ -927,24 +927,24 @@ const String _aoaPinnedMaterialToolsFilamentVersion = 'v1.77.2';
 /// binaries) and cached binary reuse (before executing matc/resgen).
 const Map<String, _PinnedMaterialTools> _aoaMaterialToolsPins = {
   'windows': (
-    archiveSha256: 'cf14b524f8e95725ee1427fe658bf16c4fe3c4f885d6b5a3206f6ba87c095f2c',
-    matcSha256: '26f52ddcf74d3a8b7758980445b9ce658d4e880b327988a98920f4620a71a8e9',
-    resgenSha256: '4d39e2129d3dac143a371c90826160954ea670d05249f9e9d090e87a249297d2',
+    archiveSha256: 'ba5f2df17bd138c0039a8c88ed5e66786a9db0cd5d0e13b0d39266ef028481cd',
+    matcSha256: '11d150d33fee9ba159da8cf4ed9c56a81cb41cc009b2677bab0a7efa08d49ede',
+    resgenSha256: '2178f87f8af91cb0b4520584e312d23b6704f12a2c63ae59cd373bd0e67da28f',
   ),
   'linux': (
-    archiveSha256: '86a241f8a724d048b8a8f58a0cb6f7d972f2d47f7bf8986bdc96589ed7f54898',
-    matcSha256: 'ec0c4f84d29304bc039e4c16c0c7a77c35051838d49c43eb558a4caf705b2835',
-    resgenSha256: 'ebf4be612fac4bd5985699e98429dcce3957526df57e0e673395433d542f86de',
+    archiveSha256: '8642ffc9d9d274fe047ae43a5df2501c16a33e6b4e6524ab16bc5af80efe10bf',
+    matcSha256: 'cc43c3873880df8ab6763b14c033a967c58698518cc2546773084691a28a0ce9',
+    resgenSha256: '231946256f2862f1508fc7075496805722ba17aa7767f80552a657589d117780',
   ),
   'linux-arm64': (
-    archiveSha256: '47cb55e0e24d82fa3322858608bf2347a66051985dd3e7c9d76424ed0ae56559',
-    matcSha256: 'fee9bdeb599105aba72c8311689aa1a4172967c58a5a414c47a05473666823ee',
-    resgenSha256: '043ae531be9fce017696b2fae3a5c5b9219afdecf299a3d9cee904857d487e2e',
+    archiveSha256: '336eac4fa7b28faf24d5a9eab24fcc8ba4f7a62014169b6ac58aab00d1a88218',
+    matcSha256: '36a2a91daebaa323247c00fb93beaa6010828c2f06b362078a1d82a65a7af0b0',
+    resgenSha256: 'e01e04555d4d3e0353b73a43e5b617e48814bb74b71348b3c83c250303833a31',
   ),
   'macos': (
-    archiveSha256: 'b457a1290c76ee60f3d9228af461c2259b52f6f3bf0db5e48e6196fde863365c',
-    matcSha256: '4b807c5d3d2cd42d580dd1d249fede2e0899db79a5e755307e7f3eedd8de7e6b',
-    resgenSha256: '5c96443fda8ec9124c3d1c571429de628e625fb10cb86a4f2f87391287f6b26c',
+    archiveSha256: '0762d88882f3a61f946dc8bdc6cea284d280c5d0e467a2ab965756d02c2bc56e',
+    matcSha256: 'c7f5b104df26532e8460732b0fac24eecf14a44da0634c0b6a5a1cad86a16420',
+    resgenSha256: 'e91a9cc56d3efd5b080a65797d34fbae151e0860eebc6fdd51cc1025d5c76f62',
   ),
 };
 
