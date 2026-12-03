@@ -279,6 +279,12 @@ class _ThermionWidgetInternalState extends State<ThermionWidgetInternal> {
           if (_texture == null) {
             // Initial case - no texture yet
             _scheduleTextureAllocation(width, height);
+          } else {
+            // A -> B -> A within the debounce window: the timer scheduled for B
+            // would otherwise still reallocate at the size we already have.
+            _debounceTimer?.cancel();
+            _pendingWidth = null;
+            _pendingHeight = null;
           }
           return _buildSurface();
         }
@@ -327,6 +333,12 @@ class _ThermionWidgetInternalState extends State<ThermionWidgetInternal> {
 
   Future<void> _performTextureAllocation(int width, int height) async {
     if (_disposing) return;
+    // Queued allocations can outlive the size change that requested them.
+    if (_texture != null &&
+        width == _currentWidth &&
+        height == _currentHeight) {
+      return;
+    }
 
     PlatformTextureDescriptor? texture;
 
