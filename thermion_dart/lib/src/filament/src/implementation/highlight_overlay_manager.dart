@@ -194,14 +194,30 @@ class FFIHighlightOverlayManager extends HighlightOverlayManager {
     await _edgeDetectionPass.setViewport(width, height);
   }
 
+  // Tail of the highlight mutation queue. addHighlight/removeHighlight check
+  // their tracking set, await a native call, and only then update the set. Two
+  // calls in flight for one entity (select then deselect in quick succession)
+  // interleaved at those awaits: a remove that ran before the add finished saw
+  // the entity as untracked and returned, leaving the silhouette on forever.
+  // Running them one at a time keeps the final state equal to the last request.
+  Future<void> _mutations = Future<void>.value();
+
+  Future<T> _serialize<T>(Future<T> Function() operation) {
+    final result = _mutations.then((_) => operation());
+    // A failed mutation must not block the ones queued behind it.
+    _mutations = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return result;
+  }
+
   /// Add a highlight for an entity.
+  @override
   Future<void> addHighlight({
     required ThermionEntity target,
     double outlineWidth = 3.0,
     double r = 1.0,
     double g = 0.0,
     double b = 0.0,
-  }) async {
+  }) => _serialize(() async {
     // ALWAYS update outline params (even if already highlighted)
     await _edgeDetectionPass.setOutlineParams(width: outlineWidth, r: r, g: g, b: b);
 
@@ -219,10 +235,13 @@ class FFIHighlightOverlayManager extends HighlightOverlayManager {
     await _silhouettePass.addHighlight(target: target);
 
     _highlightedEntities.add(target);
-  }
+  });
 
   /// Remove highlight from an entity.
-  Future<void> removeHighlight(ThermionEntity target) async {
+  @override
+  Future<void> removeHighlight(ThermionEntity target) => _serialize(() => _removeNow(target));
+
+  Future<void> _removeNow(ThermionEntity target) async {
     if (!_highlightedEntities.contains(target)) {
       return;
     }
@@ -232,10 +251,11 @@ class FFIHighlightOverlayManager extends HighlightOverlayManager {
   }
 
   /// Remove all highlights.
-  Future<void> clearHighlights() async {
-    final entities = _highlightedEntities.toList();
-    for (final entity in entities) {
-      await removeHighlight(entity);
+  Future<void> clearHighlights() => _serialize(_clearNow);
+
+  Future<void> _clearNow() async {
+    for (final entity in _highlightedEntities.toList()) {
+      await _removeNow(entity);
     }
   }
 
