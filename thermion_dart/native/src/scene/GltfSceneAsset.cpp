@@ -11,6 +11,7 @@
 #include "gltfio/FilamentInstance.h"
 #include "Log.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 #include <cstdlib>
@@ -27,8 +28,11 @@
 #include <gltfio/FilamentAsset.h>
 #include <gltfio/FilamentInstance.h>
 #include <gltfio/MaterialProvider.h>
+#include <gltfio/NodeManager.h>
 
 #include <cgltf.h>
+
+#include <tsl/robin_map.h>
 
 #include <geometry/SurfaceOrientation.h>
 
@@ -235,37 +239,7 @@ namespace thermion
 
         if (needsGeometryUpdate)
         {
-            auto *instEntities = instance->getEntities();
-            size_t instEntityCount = instance->getEntityCount();
-            size_t totalBuffers = _preservedVertexBuffers.size();
-            size_t bufferIndex = 0;
-            size_t appliedCount = 0;
-            for (size_t ei = 0; ei < instEntityCount && bufferIndex < totalBuffers; ei++)
-            {
-                auto instRi = rm.getInstance(instEntities[ei]);
-                if (!instRi.isValid())
-                    continue;
-                size_t primCount = rm.getPrimitiveCount(instRi);
-                for (size_t pi = 0; pi < primCount && bufferIndex < totalBuffers; pi++)
-                {
-                    // Placeholder slots (non-triangle prims, or entities
-                    // that had no mesh match): leave the gltfio-built
-                    // geometry on this primitive untouched.
-                    if (!_preservedVertexBuffers[bufferIndex])
-                    {
-                        bufferIndex++;
-                        continue;
-                    }
-                    rm.setGeometryAt(instRi, pi,
-                                     RenderableManager::PrimitiveType::TRIANGLES,
-                                     _preservedVertexBuffers[bufferIndex],
-                                     _preservedIndexBuffers[bufferIndex],
-                                     0, _preservedIndexCounts[bufferIndex]);
-                    bufferIndex++;
-                    appliedCount++;
-                }
-            }
-            TRACE("createInstance: applied %zu preserved geometry buffers to new instance", appliedCount);
+            applyPreservedGeometry(instance);
         }
 
         std::unique_ptr<GltfSceneAssetInstance> sceneAssetInstance = std::make_unique<GltfSceneAssetInstance>(
@@ -285,55 +259,91 @@ namespace thermion
     static const auto FREE_CB = [](void *mem, size_t, void *)
     { delete[] static_cast<uint8_t *>(mem); };
 
-    // Build a map from node/mesh name to cgltf_mesh for all nodes in the asset.
-    // Multiple nodes can reference the same mesh, so we also build a flat list
-    // of (name, mesh) pairs to handle unnamed nodes by index.
-    struct MeshEntry
+    namespace
     {
-        const char *name;     // node name (may be null)
-        const char *meshName; // mesh name (may be null)
-        const cgltf_mesh *mesh;
-    };
+        constexpr size_t kNoParentNode = static_cast<size_t>(-1);
 
-    static void collectAllMeshEntries(const cgltf_data *data, std::vector<MeshEntry> &entries)
-    {
-        for (cgltf_size i = 0; i < data->nodes_count; i++)
+        struct EntityNode
         {
-            const cgltf_node &node = data->nodes[i];
-            if (node.mesh)
+            const cgltf_node *node;
+            size_t parent; // index in the same list; kNoParentNode for a root
+        };
+    } // namespace
+
+    // The glTF node behind each entity of an instance, in the order of
+    // FilamentInstance::getEntities(). Names cannot identify them: gltfpack
+    // leaves mesh nodes unnamed and several nodes may share a name.
+    //
+    // gltfio creates one entity per node, walking each root in pre-order. It
+    // keeps the roots in a hash map keyed by node pointer
+    // (FFilamentAsset::mRootNodes), so only the same map, filled the same way,
+    // visits them in the same order. Keep in step with gltfio's
+    // AssetLoader::createRootAsset and traverseEntities.
+    static std::vector<EntityNode> nodesInEntityOrder(const cgltf_data *data)
+    {
+        tsl::robin_map<cgltf_node *, bool> roots;
+        const size_t sceneCount = std::min<size_t>(data->scenes_count, gltfio::NodeManager::MAX_SCENE_COUNT);
+        for (size_t si = 0; si < sceneCount; ++si)
+        {
+            const cgltf_scene &scene = data->scenes[si];
+            for (cgltf_size ni = 0; ni < scene.nodes_count; ++ni)
             {
-                entries.push_back({node.name, node.mesh->name, node.mesh});
+                roots[scene.nodes[ni]] = true;
             }
         }
+        for (cgltf_size i = 0; i < data->nodes_count; ++i)
+        {
+            cgltf_node *node = &data->nodes[i];
+            if (!node->parent && roots.find(node) == roots.end())
+            {
+                roots.insert({node, true});
+            }
+        }
+
+        std::vector<EntityNode> ordered;
+        std::vector<EntityNode> stack;
+        for (const auto &root : roots)
+        {
+            stack.push_back({root.first, kNoParentNode});
+            while (!stack.empty())
+            {
+                const EntityNode next = stack.back();
+                stack.pop_back();
+                const size_t index = ordered.size();
+                ordered.push_back(next);
+                for (cgltf_size i = next.node->children_count; i > 0; --i)
+                {
+                    stack.push_back({next.node->children[i - 1], index});
+                }
+            }
+        }
+        return ordered;
     }
 
-    // Find the cgltf_mesh for a given renderable entity by matching names.
-    static const cgltf_mesh *findMeshForEntity(
-        utils::Entity entity,
-        utils::NameComponentManager *ncm,
-        const std::vector<MeshEntry> &meshEntries)
+    // False when the instance's entities do not line up with [nodes] (a gltfio
+    // change, say): no rebuilt geometry is better than another node's vertices.
+    static bool entitiesMatchNodes(
+        Engine &engine,
+        gltfio::FilamentInstance &instance,
+        const std::vector<EntityNode> &nodes)
     {
-        auto ni = ncm->getInstance(entity);
-        if (!ni.isValid())
-            return nullptr;
+        if (instance.getEntityCount() != nodes.size())
+            return false;
 
-        auto entityName = ncm->getName(ni);
-        if (!entityName || strlen(entityName) == 0)
-            return nullptr;
-
-        // Match against node name first, then mesh name
-        for (const auto &entry : meshEntries)
+        auto &rm = engine.getRenderableManager();
+        auto &tm = engine.getTransformManager();
+        const utils::Entity *entities = instance.getEntities();
+        for (size_t i = 0; i < nodes.size(); i++)
         {
-            if (entry.name && strcmp(entry.name, entityName) == 0)
-            {
-                return entry.mesh;
-            }
-            if (entry.meshName && strcmp(entry.meshName, entityName) == 0)
-            {
-                return entry.mesh;
-            }
+            const auto parent = nodes[i].parent == kNoParentNode ? instance.getRoot() : entities[nodes[i].parent];
+            if (tm.getParent(tm.getInstance(entities[i])) != parent)
+                return false;
+            const auto ri = rm.getInstance(entities[i]);
+            const cgltf_mesh *mesh = nodes[i].node->mesh;
+            if (ri.isValid() && (!mesh || mesh->primitives_count != rm.getPrimitiveCount(ri)))
+                return false;
         }
-        return nullptr;
+        return true;
     }
 
     bool GltfSceneAsset::rebuildVertexBuffers(bool preserveTopology)
@@ -352,14 +362,23 @@ namespace thermion
             return false;
         }
 
-        std::vector<MeshEntry> meshEntries;
-        collectAllMeshEntries(sourceData, meshEntries);
+        if (_asset->getAssetInstanceCount() == 0)
+        {
+            Log("rebuildVertexBuffers: asset has no instance");
+            return false;
+        }
 
-        // Use the root asset's getEntities() to match what getChildEntities() returns.
-        // This ensures the entity enumeration order is consistent between rebuild
-        // and queries.
-        auto *allEntities = _asset->getEntities();
-        size_t allEntityCount = _asset->getEntityCount();
+        // One set of buffers, built from the first instance and shared by all.
+        // Not _asset->getEntities(): that lists every instance, renderables
+        // sorted first.
+        auto *primary = _asset->getAssetInstances()[0];
+        const auto nodes = nodesInEntityOrder(sourceData);
+        if (!entitiesMatchNodes(*_engine, *primary, nodes))
+        {
+            Log("rebuildVertexBuffers: cannot map entities to glTF nodes");
+            return false;
+        }
+        const utils::Entity *entities = primary->getEntities();
         auto &rm = _engine->getRenderableManager();
         bool allPrimitivesRebuilt = true;
         size_t rebuiltPrimitiveCount = 0;
@@ -374,66 +393,18 @@ namespace thermion
             allPrimitivesRebuilt = false;
         };
 
-        TRACE("rebuildVertexBuffers: meshEntries=%zu entityCount=%zu nodes=%zu",
-              meshEntries.size(), allEntityCount, sourceData->nodes_count);
-
-        // Fallback index for entities without names: assign mesh entries
-        // sequentially to renderable entities that fail name matching.
-        size_t fallbackMeshIndex = 0;
-
-        for (size_t ei = 0; ei < allEntityCount; ei++)
+        for (size_t ei = 0; ei < nodes.size(); ei++)
         {
-            auto entity = allEntities[ei];
+            auto entity = entities[ei];
             auto ri = rm.getInstance(entity);
             if (!ri.isValid())
                 continue;
 
-            // Store the mapping from entity to its starting primitive offset
-            // BEFORE processing this entity's primitives
-            _entityToPrimitiveOffset[utils::Entity::smuggle(entity)] = _preservedVertexBuffers.size();
-
-            const cgltf_mesh *mesh = findMeshForEntity(entity, _ncm, meshEntries);
-            if (!mesh)
-            {
-                // Name-based matching failed — use sequential fallback.
-                if (fallbackMeshIndex < meshEntries.size())
-                {
-                    mesh = meshEntries[fallbackMeshIndex].mesh;
-                    TRACE("rebuildVertexBuffers: fallback mesh %zu for entity %zu", fallbackMeshIndex, ei);
-                    fallbackMeshIndex++;
-                }
-                else
-                {
-                    // Pad placeholder slots so _preservedVertexBuffers stays
-                    // 1:1 with the renderable's primitives. Downstream code
-                    // (Dart's getFlatPrimitiveIndex, the per-instance update
-                    // loops below) treats each slot as "the i-th renderable
-                    // primitive of this asset" — skipping silently here would
-                    // shift every subsequent entity's flat index.
-                    size_t skippedPrimCount = rm.getPrimitiveCount(ri);
-                    TRACE("rebuildVertexBuffers: no mesh (named or fallback) for entity %zu — padding %zu placeholder slots", ei, skippedPrimCount);
-                    for (size_t pi = 0; pi < skippedPrimCount; pi++)
-                    {
-                        appendPlaceholder();
-                    }
-                    continue;
-                }
-            }
+            const cgltf_mesh *mesh = nodes[ei].node->mesh;
 
             const size_t renderablePrimitiveCount = rm.getPrimitiveCount(ri);
-            if (mesh->primitives_count != renderablePrimitiveCount)
-            {
-                allPrimitivesRebuilt = false;
-                TRACE("rebuildVertexBuffers: mesh/renderable primitive count mismatch at entity %zu (%zu vs %zu)",
-                      ei, static_cast<size_t>(mesh->primitives_count), renderablePrimitiveCount);
-            }
             for (size_t pi = 0; pi < renderablePrimitiveCount; pi++)
             {
-                if (pi >= mesh->primitives_count)
-                {
-                    appendPlaceholder();
-                    continue;
-                }
                 const cgltf_primitive &prim = mesh->primitives[pi];
 
                 if (prim.type != cgltf_primitive_type_triangles)
@@ -953,11 +924,6 @@ namespace thermion
                 ib->setBuffer(*_engine,
                               IndexBuffer::BufferDescriptor(newIndices, indexDataSize, FREE_CB));
 
-                // --- Replace geometry on the renderable ---
-                rm.setGeometryAt(ri, pi,
-                                 RenderableManager::PrimitiveType::TRIANGLES,
-                                 vb, ib, 0, newIndexCount);
-
                 _preservedVertexBuffers.push_back(vb);
                 _preservedVertexBufferStorageModes.push_back(
                     preserveSourceTopology
@@ -973,85 +939,50 @@ namespace thermion
             }
         }
 
-        // Update pre-allocated instances 1+ with the rebuilt geometry.
-        // Instance 0 was already handled by the primary loop above.
-        // Sequential indexing is safe here because both the primary loop and
-        // this loop enumerate entities via getEntities() in the same order.
-        size_t totalBuffers = _preservedVertexBuffers.size();
-        auto instanceCount = _asset->getAssetInstanceCount();
-        for (size_t inst = 1; inst < instanceCount; inst++)
+        // Also records instance 0's entity offsets.
+        for (size_t inst = 0; inst < _asset->getAssetInstanceCount(); inst++)
         {
-            auto *filamentInstance = _asset->getAssetInstances()[inst];
-            auto *instEntities = filamentInstance->getEntities();
-            size_t instEntityCount = filamentInstance->getEntityCount();
-
-            size_t bufferIndex = 0;
-            for (size_t ei = 0; ei < instEntityCount && bufferIndex < totalBuffers; ei++)
-            {
-                auto instRi = rm.getInstance(instEntities[ei]);
-                if (!instRi.isValid())
-                    continue;
-
-                size_t primCount = rm.getPrimitiveCount(instRi);
-                for (size_t pi = 0; pi < primCount && bufferIndex < totalBuffers; pi++)
-                {
-                    // Placeholder slots: skip — the gltfio-built geometry
-                    // remains in place on this primitive.
-                    if (!_preservedVertexBuffers[bufferIndex])
-                    {
-                        bufferIndex++;
-                        continue;
-                    }
-                    rm.setGeometryAt(instRi, pi,
-                                     RenderableManager::PrimitiveType::TRIANGLES,
-                                     _preservedVertexBuffers[bufferIndex],
-                                     _preservedIndexBuffers[bufferIndex],
-                                     0, _preservedIndexCounts[bufferIndex]);
-                    bufferIndex++;
-                }
-            }
+            applyPreservedGeometry(_asset->getAssetInstances()[inst]);
         }
 
         _geometryPreserved = rebuiltPrimitiveCount > 0;
         return allPrimitivesRebuilt && rebuiltPrimitiveCount > 0;
     }
 
+    // Every instance lists its entities in the same order, so preserved slot n
+    // is the n-th renderable primitive of any of them.
+    void GltfSceneAsset::applyPreservedGeometry(gltfio::FilamentInstance *instance)
+    {
+        auto &rm = _engine->getRenderableManager();
+        const utils::Entity *entities = instance->getEntities();
+        size_t slot = 0;
+        for (size_t ei = 0; ei < instance->getEntityCount(); ei++)
+        {
+            auto ri = rm.getInstance(entities[ei]);
+            if (!ri.isValid())
+                continue;
+
+            _entityToPrimitiveOffset[utils::Entity::smuggle(entities[ei])] = slot;
+            const size_t primitiveCount = rm.getPrimitiveCount(ri);
+            for (size_t pi = 0; pi < primitiveCount && slot < _preservedVertexBuffers.size(); pi++, slot++)
+            {
+                // Placeholder slots keep the gltfio-built geometry.
+                if (!_preservedVertexBuffers[slot])
+                    continue;
+                rm.setGeometryAt(ri, pi,
+                                 RenderableManager::PrimitiveType::TRIANGLES,
+                                 _preservedVertexBuffers[slot],
+                                 _preservedIndexBuffers[slot],
+                                 0, _preservedIndexCounts[slot]);
+            }
+        }
+    }
+
     int GltfSceneAsset::getPrimitiveOffsetForEntity(utils::Entity entity) const
     {
-        auto it = _entityToPrimitiveOffset.find(utils::Entity::smuggle(entity));
-        if (it != _entityToPrimitiveOffset.end())
-        {
-            return it->second;
-        }
-
-        // _entityToPrimitiveOffset is keyed by the owner asset's entities (the
-        // primary instance). An entity of a secondary instance is mapped to the
-        // owner entity at the same index: gltfio enumerates every instance in
-        // the same node order, which is the same assumption createInstance and
-        // rebuildVertexBuffers already rely on when they copy the preserved
-        // buffers onto instances 1+. If the entity counts differ the mapping
-        // is not 1:1 and we refuse to guess.
-        const utils::Entity *ownerEntities = _asset->getEntities();
-        const size_t ownerEntityCount = _asset->getEntityCount();
-        for (const auto &instance : _instances)
-        {
-            auto *filamentInstance = instance->getInstance();
-            if (!filamentInstance || filamentInstance->getEntityCount() != ownerEntityCount)
-            {
-                continue;
-            }
-            const utils::Entity *instEntities = filamentInstance->getEntities();
-            for (size_t i = 0; i < ownerEntityCount; i++)
-            {
-                if (instEntities[i] != entity)
-                {
-                    continue;
-                }
-                auto owned = _entityToPrimitiveOffset.find(utils::Entity::smuggle(ownerEntities[i]));
-                return owned == _entityToPrimitiveOffset.end() ? -1 : static_cast<int>(owned->second);
-            }
-        }
-        return -1; // Entity not found or has no preserved geometry
+        const auto it = _entityToPrimitiveOffset.find(utils::Entity::smuggle(entity));
+        // -1: entity not found or has no preserved geometry
+        return it == _entityToPrimitiveOffset.end() ? -1 : static_cast<int>(it->second);
     }
 
     void GltfSceneAsset::setFlatShading(bool flatShading)

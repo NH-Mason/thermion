@@ -222,8 +222,7 @@ namespace thermion
         }
 
         /// Returns the starting primitive offset for the given entity, or -1 if
-        /// the entity has no preserved geometry (e.g., non-triangle primitives
-        /// or no mesh match during rebuild).
+        /// the entity has no preserved geometry.
         int getPrimitiveOffsetForEntity(utils::Entity entity) const override;
 
         size_t getBoneCount(size_t skinIndex) const override;
@@ -270,8 +269,12 @@ namespace thermion
         std::vector<BufferObject*> _smoothTangentBOs;
         std::vector<BufferObject*> _flatTangentBOs;
 
-        // Map from entity ID to starting offset in _preservedVertexBuffers.
-        // Built during rebuildVertexBuffers to enable O(1) lookup.
+        /// Points [instance]'s renderables at the preserved buffers and records
+        /// its entities' offsets.
+        void applyPreservedGeometry(gltfio::FilamentInstance *instance);
+
+        // Map from entity ID (of every instance) to starting offset in
+        // _preservedVertexBuffers, for O(1) lookup.
         // Uses EntityId (int32_t) instead of utils::Entity for hashability.
         std::unordered_map<EntityId, size_t> _entityToPrimitiveOffset;
     };
