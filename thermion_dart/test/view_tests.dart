@@ -508,6 +508,41 @@ void main() async {
         });
   });
 
+  test('attachTo moves the highlight overlay to a replacement swapchain', () async {
+    await ViewerBuilder(testHelper).execute((result) async {
+      final app = FilamentApp.instance!;
+      final view = result.viewer.view;
+      List<View> viewsOn(SwapChain swapChain) => [
+        for (final attachment in app.renderManager.getViewAttachments(swapChain)) attachment.view,
+      ];
+
+      final first = await app.createHeadlessSwapChain(64, 64);
+      await view.attachTo(first);
+      expect(viewsOn(first), [view]);
+
+      await view.setHighlightOverlayEnabled(true);
+      final overlay = (view as FFIView).getHighlightOverlay()!;
+      final passes = [overlay.silhouetteView, view, overlay.overlayView];
+
+      // A resize: the old swapchain is still attached while the new one binds.
+      final second = await app.createHeadlessSwapChain(64, 64);
+      await view.attachTo(second);
+      expect(viewsOn(second), passes);
+      await app.destroySwapChain(first);
+      expect(viewsOn(second), passes);
+
+      // Reopening the app: the surface goes away before the new one arrives.
+      await app.destroySwapChain(second);
+      final third = await app.createHeadlessSwapChain(64, 64);
+      await view.attachTo(third);
+      expect(viewsOn(third), passes);
+
+      await view.setHighlightOverlayEnabled(false);
+      expect(viewsOn(third), [view]);
+      await app.destroySwapChain(third);
+    });
+  });
+
   test('show/hide stencil highlight', () async {
     await ViewerBuilder(testHelper).setRenderTargetEnabled(true).setStencilBufferEnabled(true).execute((result) async {
       await result.viewer.view.setHighlightOverlayEnabled(true);

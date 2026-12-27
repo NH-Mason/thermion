@@ -587,6 +587,16 @@ abstract class View<T> extends NativeHandle<T> {
   // Returns true if initialization succeeded, false if already enabled.
   Future setHighlightOverlayEnabled(bool enabled);
 
+  /// Attaches this view to [swapChain], together with any helper views it
+  /// renders with (the highlight overlay), in the order they must draw.
+  ///
+  /// Use this instead of `RenderManager.attach` when a surface is replaced:
+  /// attaching only this view leaves the overlay on the old swapchain, and the
+  /// outline disappears once that swapchain is destroyed.
+  Future<void> attachTo(SwapChain swapChain) async {
+    await FilamentApp.instance!.renderManager.attach(this, swapChain);
+  }
+
   /// Renders a screen-space outline around [entity] with the given color.
   ///
   /// The overlay system must be enabled first via [enableHighlightOverlay].

@@ -668,6 +668,24 @@ class FFIView extends View<Pointer<TView>> {
     }
   }
 
+  @override
+  Future<void> attachTo(SwapChain swapChain) async {
+    final overlay = _highlightOverlayManager;
+    if (overlay == null) {
+      await _app.renderManager.attach(this, swapChain);
+      return;
+    }
+    // One update, so no frame is drawn with only some of the passes.
+    await _app.renderManager.updateAttachments(
+      swapChain,
+      attach: [
+        (view: overlay.silhouetteView, order: 0),
+        (view: this, order: 1),
+        (view: overlay.overlayView, order: 2),
+      ],
+    );
+  }
+
   //
   Future _disableHighlightOverlay() async {
     if (_highlightOverlayManager == null) {

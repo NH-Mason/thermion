@@ -157,7 +157,7 @@ class _AndroidPlatformTextureBinding {
       Pointer<Void>.fromAddress(windowHandle),
     );
     try {
-      await app.renderManager.attach(view, replacement);
+      await view.attachTo(replacement);
     } catch (error, stackTrace) {
       // attach failed — destroy the orphaned replacement so it doesn't leak,
       // leaving any previous swapchain still attached, then rethrow.
