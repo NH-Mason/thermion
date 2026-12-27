@@ -632,40 +632,60 @@ class FFIView extends View<Pointer<TView>> {
     return _highlightOverlayManager;
   }
 
+  List<({View view, int order})> _overlayAttachments(HighlightOverlayManager overlay) => [
+    (view: overlay.silhouetteView, order: 0),
+    (view: this, order: 1),
+    (view: overlay.overlayView, order: 2),
+  ];
+
   //
   Future _enableHighlightOverlay() async {
-    final rm = _app.renderManager;
-    final swapChains = rm.getAttachedSwapChains(this).toList();
-    if (swapChains.isEmpty) {
-      throw Exception("View must be attached to a swapchain first");
-    }
-
-    if (_highlightOverlayManager == null) {
+    final creating = _highlightOverlayManager == null;
+    final HighlightOverlayManager overlay;
+    if (creating) {
       final vp = await getViewport();
       final width = vp.width > 0 ? vp.width : 1;
       final height = vp.height > 0 ? vp.height : 1;
 
       // Create manager if not exists
-      _highlightOverlayManager = await HighlightOverlayManager.create(_app, width, height);
+      overlay = await HighlightOverlayManager.create(_app, width, height);
 
       // Set the camera - silhouette view shares the main camera
       final camera = await getCamera();
-      await _highlightOverlayManager!.setCamera(camera);
+      await overlay.setCamera(camera);
+    } else {
+      overlay = _highlightOverlayManager!;
     }
 
     // Configure output: render target (macOS/iOS) or swapchain (web/Android)
-    await rm.detach(this, swapChain: swapChains.first);
-    await rm.attach(_highlightOverlayManager!.silhouetteView, swapChains.first, renderOrder: 0);
-    await rm.attach(this, swapChains.first, renderOrder: 1);
-    await rm.attach(_highlightOverlayManager!.overlayView, swapChains.first, renderOrder: 2);
-
     if (renderTarget != null) {
-      await _highlightOverlayManager!.setRenderTarget(this, renderTarget!);
+      await overlay.setRenderTarget(this, renderTarget!);
       _logger.fine("Highlight overlay enabled (render target mode)");
     } else {
-      await _highlightOverlayManager!.setSwapChain(swapChains.first);
+      await overlay.overlayView.setRenderTarget(null);
       _logger.fine("Highlight overlay enabled (swapchain mode)");
     }
+
+    if (creating) {
+      _highlightOverlayManager = overlay;
+      // setViewport only reaches an assigned overlay: catch up with a resize
+      // that came in while it was being created.
+      final vp = await getViewport();
+      await overlay.setViewport(vp.width > 0 ? vp.width : 1, vp.height > 0 ? vp.height : 1);
+    }
+    if (!identical(_highlightOverlayManager, overlay)) {
+      return;
+    }
+
+    // Read attached swapchains after all awaits so we never touch one that
+    // was replaced or destroyed in the meantime. If none is attached yet, keep
+    // the overlay prepared so the next attachTo attaches all three passes.
+    final rm = _app.renderManager;
+    final swapChains = rm.getAttachedSwapChains(this).toList();
+    final passes = _overlayAttachments(overlay);
+    await Future.wait([
+      for (final swapChain in swapChains) rm.updateAttachments(swapChain, attach: passes),
+    ]);
   }
 
   @override
@@ -676,33 +696,25 @@ class FFIView extends View<Pointer<TView>> {
       return;
     }
     // One update, so no frame is drawn with only some of the passes.
-    await _app.renderManager.updateAttachments(
-      swapChain,
-      attach: [
-        (view: overlay.silhouetteView, order: 0),
-        (view: this, order: 1),
-        (view: overlay.overlayView, order: 2),
-      ],
-    );
+    await _app.renderManager.updateAttachments(swapChain, attach: _overlayAttachments(overlay));
   }
 
   //
   Future _disableHighlightOverlay() async {
-    if (_highlightOverlayManager == null) {
+    final manager = _highlightOverlayManager;
+    if (manager == null) {
       return;
     }
 
-    final rm = _app.renderManager;
-
-    await rm.detach(_highlightOverlayManager!.silhouetteView);
-    await rm.detach(_highlightOverlayManager!.overlayView);
-
-    // Set to null BEFORE calling destroy so a concurrent
-    // setPresentationRenderTarget cannot route to the already-destroyed
-    // EdgeDetectionView
-    final manager = _highlightOverlayManager;
+    // Clear BEFORE detaching or destroying so a concurrent attachTo or
+    // setPresentationRenderTarget cannot re-attach or route to views about to
+    // be destroyed.
     _highlightOverlayManager = null;
-    await manager!.destroy();
+
+    final rm = _app.renderManager;
+    await rm.detach(manager.silhouetteView);
+    await rm.detach(manager.overlayView);
+    await manager.destroy();
 
     _logger.info("Highlight overlay disabled");
   }

@@ -543,6 +543,137 @@ void main() async {
     });
   });
 
+  test('enabling highlight overlay attaches to swapchains active after setup', () async {
+    await ViewerBuilder(testHelper).execute((result) async {
+      final app = FilamentApp.instance!;
+      final view = result.viewer.view;
+      List<View> viewsOn(SwapChain swapChain) => [
+        for (final attachment in app.renderManager.getViewAttachments(swapChain)) attachment.view,
+      ];
+
+      // Start with only the swapchains this test controls.
+      await app.renderManager.detach(view);
+
+      final first = await app.createHeadlessSwapChain(64, 64);
+      final second = await app.createHeadlessSwapChain(64, 64);
+      var firstDestroyed = false;
+      SwapChain? third;
+
+      try {
+        await view.attachTo(first);
+
+        // Start enabling, then replace first with second while
+        // HighlightOverlayManager.create is still awaiting.
+        final enableFuture = view.setHighlightOverlayEnabled(true);
+        await view.attachTo(second);
+        await app.destroySwapChain(first);
+        firstDestroyed = true;
+        await view.setViewport(80, 48);
+        await enableFuture;
+
+        final overlay = (view as FFIView).getHighlightOverlay()!;
+        for (final helper in [overlay.silhouetteView, overlay.overlayView]) {
+          final viewport = await helper.getViewport();
+          expect((viewport.width, viewport.height), (80, 48));
+        }
+        final passes = [overlay.silhouetteView, view, overlay.overlayView];
+        expect(viewsOn(first), isEmpty);
+        expect(viewsOn(second), passes);
+
+        // With two swapchains attached at once (resize), enabling attaches all
+        // three passes to each of them.
+        third = await app.createHeadlessSwapChain(64, 64);
+        await app.renderManager.attach(view, third);
+        await view.setHighlightOverlayEnabled(true);
+        expect(viewsOn(second), passes);
+        expect(viewsOn(third), passes);
+        await app.render();
+      } finally {
+        await view.setHighlightOverlayEnabled(false);
+        await app.renderManager.detach(view);
+        if (firstDestroyed && viewsOn(first).isNotEmpty) {
+          await app.renderManager.detachAll(first);
+        } else if (!firstDestroyed) {
+          await app.destroySwapChain(first);
+        }
+        await app.destroySwapChain(second);
+        if (third != null) {
+          await app.destroySwapChain(third);
+        }
+      }
+    });
+  });
+
+  test('attachTo during highlight overlay disable does not re-attach overlay views', () async {
+    await ViewerBuilder(testHelper).execute((result) async {
+      final app = FilamentApp.instance!;
+      final view = result.viewer.view;
+      List<View> viewsOn(SwapChain swapChain) => [
+        for (final attachment in app.renderManager.getViewAttachments(swapChain)) attachment.view,
+      ];
+
+      await app.renderManager.detach(view);
+
+      final first = await app.createHeadlessSwapChain(64, 64);
+      final second = await app.createHeadlessSwapChain(64, 64);
+
+      try {
+        await view.attachTo(first);
+        await view.setHighlightOverlayEnabled(true);
+
+        // Start disabling, then call attachTo in the same turn while
+        // _disableHighlightOverlay is awaiting its first detach.
+        final disableFuture = view.setHighlightOverlayEnabled(false);
+        final attachFuture = view.attachTo(second);
+        await Future.wait([disableFuture, attachFuture]);
+
+        expect((view as FFIView).getHighlightOverlay(), isNull);
+        expect(viewsOn(first), [view]);
+        expect(viewsOn(second), [view]);
+        await app.render();
+      } finally {
+        await app.destroySwapChain(first);
+        await app.destroySwapChain(second);
+      }
+    });
+  });
+
+  test('enabling highlight overlay without a swapchain prepares it for the next attachTo', () async {
+    await ViewerBuilder(testHelper).execute((result) async {
+      final app = FilamentApp.instance!;
+      final view = result.viewer.view;
+      List<View> viewsOn(SwapChain swapChain) => [
+        for (final attachment in app.renderManager.getViewAttachments(swapChain)) attachment.view,
+      ];
+
+      await app.renderManager.detach(view);
+      expect(app.renderManager.getAttachedSwapChains(view), isEmpty);
+
+      SwapChain? swapChain;
+      try {
+        await view.setHighlightOverlayEnabled(true);
+        final overlay = (view as FFIView).getHighlightOverlay();
+        expect(overlay, isNotNull);
+
+        final cube = await app.createGeometry(GeometryUtils.cube(flipUvs: true));
+        await result.viewer.addToScene(cube);
+        await view.setStencilHighlight(cube, r: 1.0, g: 0.5, b: 0.0, outlineWidth: 3.0);
+
+        swapChain = await app.createHeadlessSwapChain(64, 64);
+        await view.attachTo(swapChain);
+        expect(viewsOn(swapChain), [overlay!.silhouetteView, view, overlay.overlayView]);
+        await app.render();
+
+        await view.removeStencilHighlight(cube);
+      } finally {
+        await view.setHighlightOverlayEnabled(false);
+        if (swapChain != null) {
+          await app.destroySwapChain(swapChain);
+        }
+      }
+    });
+  });
+
   test('show/hide stencil highlight', () async {
     await ViewerBuilder(testHelper).setRenderTargetEnabled(true).setStencilBufferEnabled(true).execute((result) async {
       await result.viewer.view.setHighlightOverlayEnabled(true);
